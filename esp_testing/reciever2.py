@@ -1,3 +1,25 @@
+########################################################################
+# Document: reciever2.py
+# Project: SCALE Automated Vision System
+# Institution: University of St. Thomas
+# Contributors: Dan Walczak, Bennett Nelson, Erik Perez, 
+#               Louis Stevenson, Ryan Bercich, Theodore Thorpe
+# Description: 
+#   TODO: add description...
+#   This file contains the required content to enable the ESP32 camera
+#   module to connect via WiFi to the Raspberry Pi and stream video footage
+#   of the Yolo model running a basic IC detection model to adjust the location
+#   of the robotic arm. The goal of this demo file to refine the features needs
+#   prior to integration of the system. 
+########################################################################
+'''
+Things to work on: 
+    - increase confidence threshold and reduce bounding boxes -> this could also be accomplished by refining the model in other aspects
+    - track only the closest bounding box to the midpoint location -> we want to pickup the IC, but we want to pickup the correct one
+    - adjust arm if no IC is found  -> if an IC is out of image frame we should move the arm around a little to try to find one first
+    - add a timout for tracking to not overadjust.. -> this could be solved another way 
+
+'''
 import argparse
 import socket
 import struct
