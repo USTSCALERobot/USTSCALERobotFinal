@@ -429,7 +429,10 @@ def main() -> int:
         return 1
 
     try:
-        for raw_line in sys.stdin:
+        while True:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
             line = raw_line.strip()
             if not line:
                 continue

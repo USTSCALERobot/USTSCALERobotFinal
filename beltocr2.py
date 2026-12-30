@@ -279,6 +279,7 @@ class PersistentOCRClient:
         self.backend = backend
         self.process: Optional[subprocess.Popen] = None
         self.selector: Optional[selectors.BaseSelector] = None
+        self._read_buffer = bytearray()
         self.recent_logs: collections.deque = collections.deque(maxlen=30)
         self.init_seconds: float = 0.0
 
@@ -339,17 +340,43 @@ class PersistentOCRClient:
             f"CPU OCR worker Python not found: {HAILO_VENV_PYTHON}"
         )
 
+    def _send_json(self, payload: Dict) -> None:
+        assert self.process is not None and self.process.stdin is not None
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
     def _read_protocol_message(self, timeout: float) -> Dict:
         assert self.process is not None and self.process.stdout is not None
         assert self.selector is not None
 
+        fd = self.process.stdout.fileno()
         deadline = time.monotonic() + timeout
         while True:
+            # Always drain complete lines already in our buffer before calling
+            # select() so buffered bytes can never stall on an empty OS pipe.
+            while b"\n" in self._read_buffer:
+                nl_idx = self._read_buffer.index(b"\n")
+                raw_line = bytes(self._read_buffer[:nl_idx])
+                del self._read_buffer[: nl_idx + 1]
+                line = raw_line.decode("utf-8", errors="replace")
+
+                if OCR_WORKER_PROTOCOL_PREFIX in line:
+                    payload = line.split(OCR_WORKER_PROTOCOL_PREFIX, 1)[1].strip()
+                    return json.loads(payload)
+
+                stripped = line.rstrip()
+                if stripped:
+                    self.recent_logs.append(stripped)
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                tail = "\n".join(self.recent_logs)
                 raise TimeoutError(
-                    f"Persistent OCR worker timed out after {timeout:.0f}s"
+                    f"Persistent OCR worker timed out after {timeout:.0f}s.\n"
+                    f"Recent worker logs:\n{tail}"
                 )
+
             events = self.selector.select(timeout=min(0.25, remaining))
             if not events:
                 if self.process.poll() is not None:
@@ -360,23 +387,23 @@ class PersistentOCRClient:
                     )
                 continue
 
-            line = self.process.stdout.readline()
-            if not line:
-                if self.process.poll() is not None:
-                    tail = "\n".join(self.recent_logs)
-                    raise RuntimeError(
-                        f"Persistent OCR worker closed stdout "
-                        f"(code {self.process.returncode}):\n{tail}"
-                    )
-                continue
-
-            if OCR_WORKER_PROTOCOL_PREFIX in line:
-                payload = line.split(OCR_WORKER_PROTOCOL_PREFIX, 1)[1].strip()
-                return json.loads(payload)
-
-            stripped = line.rstrip()
-            if stripped:
-                self.recent_logs.append(stripped)
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if self._read_buffer:
+                    trailing = self._read_buffer.decode("utf-8", errors="replace")
+                    self._read_buffer.clear()
+                    if OCR_WORKER_PROTOCOL_PREFIX in trailing:
+                        payload = trailing.split(OCR_WORKER_PROTOCOL_PREFIX, 1)[1].strip()
+                        return json.loads(payload)
+                    if trailing.strip():
+                        self.recent_logs.append(trailing.strip())
+                self.process.poll()
+                tail = "\n".join(self.recent_logs)
+                raise RuntimeError(
+                    f"Persistent OCR worker closed stdout "
+                    f"(code {self.process.returncode}):\n{tail}"
+                )
+            self._read_buffer.extend(chunk)
 
     def start(self) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -384,13 +411,14 @@ class PersistentOCRClient:
 
         cmd = self._build_command()
         self.recent_logs.clear()
+        self._read_buffer.clear()
+        ocr_print(f"Starting persistent OCR worker (backend={self.backend})...")
         self.process = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
@@ -417,12 +445,8 @@ class PersistentOCRClient:
 
     def infer(self, prepared_image_path: str) -> Dict:
         self.start()
-        assert self.process is not None and self.process.stdin is not None
         try:
-            self.process.stdin.write(
-                json.dumps({"cmd": "infer", "image_path": prepared_image_path}) + "\n"
-            )
-            self.process.stdin.flush()
+            self._send_json({"cmd": "infer", "image_path": prepared_image_path})
             msg = self._read_protocol_message(HAILO_OCR_TIMEOUT)
         except Exception:
             self.close()
@@ -440,11 +464,12 @@ class PersistentOCRClient:
         sel = self.selector
         self.process = None
         self.selector = None
+        self._read_buffer.clear()
 
         if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin is not None:
-                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.write((json.dumps({"cmd": "quit"}) + "\n").encode("utf-8"))
                     proc.stdin.flush()
                 proc.wait(timeout=5)
             except Exception:
