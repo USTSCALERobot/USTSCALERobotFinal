@@ -9,6 +9,9 @@
 ########################################################################
 
 #!/usr/bin/env python3  #needs to be on line 1 for shebang to work 
+import atexit
+import collections
+import json
 import os
 import subprocess
 import selectors
@@ -18,10 +21,10 @@ from difflib import SequenceMatcher
 import re
 import math
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # --- Paths & Files ---
-SAVE_FOLDER        = "/home/scalepi/Desktop/savephototest"
+SAVE_FOLDER        = os.environ.get("SAVE_FOLDER", "/home/scalepi/Desktop/savephototest")
 DETECTION_FILE     = os.path.join(SAVE_FOLDER, "latest_detection.txt")
 CIRCUIT_FILE       = os.path.join(SAVE_FOLDER, "Circuits.txt")
 PART_FILE          = os.path.join(SAVE_FOLDER, "Parts.txt")  # (unused here; left for future)
@@ -31,15 +34,43 @@ ROTATED_OUTPUT_180 = os.path.join(SAVE_FOLDER, "rotated_blob_180.png")
 FINAL_OCR_OUTPUT   = os.path.join(SAVE_FOLDER, "final_oriented_chip.png")
 REQUEST_FILE       = os.path.join(SAVE_FOLDER, "chip_request_input.txt")
 
+# OCR backend selection:
+#   - "hailo_persistent" (default): single persistent HailoInfer worker using
+#     ocr_det.hef + ocr.hef (loads models once per run; no GStreamer restarts).
+#   - "hailo_cli": legacy per-image GStreamer `hailo-ocr` subprocess.
+#   - "cpu": PaddleOCR ONNX via rapidocr-onnxruntime on CPU (loaded once).
+OCR_BACKEND = os.environ.get("OCR_BACKEND", "hailo_persistent").strip().lower()
+
 # Hailo's official PaddleOCR application performs both text detection and
 # recognition on the Hailo-8L. The setup script supplies its model/resource
 # environment. Both paths may be overridden for a different installation.
 HAILO_APPS_SETUP = os.environ.get(
     "HAILO_APPS_SETUP", "/home/scalepi/hailo-apps/setup_env.sh"
 )
+HAILO_APPS_DIR = os.environ.get(
+    "HAILO_APPS_DIR", os.path.dirname(HAILO_APPS_SETUP)
+)
+HAILO_VENV_PYTHON = os.environ.get(
+    "HAILO_VENV_PYTHON",
+    os.path.join(HAILO_APPS_DIR, "venv_hailo_apps", "bin", "python3"),
+)
 HAILO_OCR_EXECUTABLE = os.environ.get(
     "HAILO_OCR_EXECUTABLE",
     "/home/scalepi/hailo-apps/venv_hailo_apps/bin/hailo-ocr",
+)
+HAILO_DET_HEF = os.environ.get(
+    "HAILO_DET_HEF", "/usr/local/hailo/resources/models/hailo8l/ocr_det.hef"
+)
+HAILO_REC_HEF = os.environ.get(
+    "HAILO_REC_HEF", "/usr/local/hailo/resources/models/hailo8l/ocr.hef"
+)
+HAILO_OCR_CONFIG = os.environ.get(
+    "HAILO_OCR_CONFIG",
+    os.path.join(HAILO_APPS_DIR, "local_resources", "ocr_config.json"),
+)
+HAILO_OCR_WORKER_SCRIPT = os.environ.get(
+    "HAILO_OCR_WORKER_SCRIPT",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "hailo_ocr_worker.py"),
 )
 HAILO_ARCH = os.environ.get("HAILO_ARCH", "hailo8l")
 HAILO_OCR_TIMEOUT = float(os.environ.get("HAILO_OCR_TIMEOUT", "120"))
@@ -48,6 +79,8 @@ HAILO_OCR_MAX_FRAMES = int(os.environ.get("HAILO_OCR_MAX_FRAMES", "3"))
 OCR_ORIENTATION_SKIP_SCORE = float(
     os.environ.get("OCR_ORIENTATION_SKIP_SCORE", "0.45")
 )
+OCR_CPU_THREADS = os.environ.get("OCR_CPU_THREADS", "")
+OCR_WORKER_PROTOCOL_PREFIX = "@@OCR_JSON@@"
 
 CYAN = "\033[96m"
 RESET = "\033[0m"
@@ -239,8 +272,317 @@ def prepare_hailo_ocr_image(image_path):
     return HAILO_OCR_INPUT
 
 
-def run_hailo_ocr(image_path):
-    """Run Hailo's PaddleOCR pipeline and return its recognized text lines."""
+class PersistentOCRClient:
+    """Manages a single long-lived hailo_ocr_worker.py subprocess across calls."""
+
+    def __init__(self, backend: str = "hailo") -> None:
+        self.backend = backend
+        self.process: Optional[subprocess.Popen] = None
+        self.selector: Optional[selectors.BaseSelector] = None
+        self.recent_logs: collections.deque = collections.deque(maxlen=30)
+        self.init_seconds: float = 0.0
+
+    def _build_command(self) -> List[str]:
+        if not os.path.isfile(HAILO_OCR_WORKER_SCRIPT):
+            raise FileNotFoundError(
+                f"Persistent OCR worker script not found: {HAILO_OCR_WORKER_SCRIPT}"
+            )
+
+        worker_args = [
+            HAILO_OCR_WORKER_SCRIPT,
+            "--backend",
+            self.backend,
+        ]
+        if self.backend == "hailo":
+            if not os.path.isfile(HAILO_APPS_SETUP):
+                raise FileNotFoundError(
+                    f"Hailo Apps setup script not found: {HAILO_APPS_SETUP}"
+                )
+            if not os.path.isfile(HAILO_VENV_PYTHON):
+                raise FileNotFoundError(
+                    f"Hailo Apps Python not found: {HAILO_VENV_PYTHON}"
+                )
+            worker_args.extend(
+                [
+                    "--det-hef",
+                    HAILO_DET_HEF,
+                    "--rec-hef",
+                    HAILO_REC_HEF,
+                    "--hailo-apps-dir",
+                    HAILO_APPS_DIR,
+                    "--config",
+                    HAILO_OCR_CONFIG,
+                ]
+            )
+            shell_script = (
+                'cd "$(dirname "$1")" && '
+                'source "$1" >/dev/null && '
+                'export PYTHONUNBUFFERED=1 && '
+                'python_bin="$2"; shift 2; '
+                'exec "$python_bin" "$@"'
+            )
+            return [
+                "/bin/bash",
+                "-lc",
+                shell_script,
+                "hailo-ocr-worker",
+                HAILO_APPS_SETUP,
+                HAILO_VENV_PYTHON,
+                *worker_args,
+            ]
+
+        if OCR_CPU_THREADS:
+            worker_args.extend(["--cpu-threads", OCR_CPU_THREADS])
+        if os.path.isfile(HAILO_VENV_PYTHON):
+            return [HAILO_VENV_PYTHON, "-u", *worker_args]
+        raise FileNotFoundError(
+            f"CPU OCR worker Python not found: {HAILO_VENV_PYTHON}"
+        )
+
+    def _read_protocol_message(self, timeout: float) -> Dict:
+        assert self.process is not None and self.process.stdout is not None
+        assert self.selector is not None
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Persistent OCR worker timed out after {timeout:.0f}s"
+                )
+            events = self.selector.select(timeout=min(0.25, remaining))
+            if not events:
+                if self.process.poll() is not None:
+                    tail = "\n".join(self.recent_logs)
+                    raise RuntimeError(
+                        f"Persistent OCR worker exited unexpectedly "
+                        f"(code {self.process.returncode}):\n{tail}"
+                    )
+                continue
+
+            line = self.process.stdout.readline()
+            if not line:
+                if self.process.poll() is not None:
+                    tail = "\n".join(self.recent_logs)
+                    raise RuntimeError(
+                        f"Persistent OCR worker closed stdout "
+                        f"(code {self.process.returncode}):\n{tail}"
+                    )
+                continue
+
+            if OCR_WORKER_PROTOCOL_PREFIX in line:
+                payload = line.split(OCR_WORKER_PROTOCOL_PREFIX, 1)[1].strip()
+                return json.loads(payload)
+
+            stripped = line.rstrip()
+            if stripped:
+                self.recent_logs.append(stripped)
+
+    def start(self) -> None:
+        if self.process is not None and self.process.poll() is None:
+            return
+
+        cmd = self._build_command()
+        self.recent_logs.clear()
+        self.process = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+
+        try:
+            msg = self._read_protocol_message(HAILO_OCR_TIMEOUT)
+        except Exception:
+            self.close()
+            raise
+
+        if msg.get("status") != "ready":
+            tail = "\n".join(self.recent_logs)
+            self.close()
+            raise RuntimeError(
+                f"Persistent OCR worker failed to initialize: "
+                f"{msg.get('error', msg)}\n{tail}"
+            )
+
+        self.init_seconds = float(msg.get("init_seconds", 0.0))
+        ocr_print(
+            f"Persistent OCR worker ready (backend={msg.get('backend')}, "
+            f"init={self.init_seconds:.3f}s)"
+        )
+
+    def infer(self, prepared_image_path: str) -> Dict:
+        self.start()
+        assert self.process is not None and self.process.stdin is not None
+        try:
+            self.process.stdin.write(
+                json.dumps({"cmd": "infer", "image_path": prepared_image_path}) + "\n"
+            )
+            self.process.stdin.flush()
+            msg = self._read_protocol_message(HAILO_OCR_TIMEOUT)
+        except Exception:
+            self.close()
+            raise
+
+        if msg.get("status") != "ok":
+            raise RuntimeError(
+                f"Persistent OCR worker error for {prepared_image_path}: "
+                f"{msg.get('error', msg)}"
+            )
+        return msg
+
+    def close(self) -> None:
+        proc = self.process
+        sel = self.selector
+        self.process = None
+        self.selector = None
+
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+
+_PERSISTENT_OCR_CLIENT: Optional[PersistentOCRClient] = None
+_LOCAL_CPU_OCR_ENGINE = None
+
+
+def shutdown_ocr_worker() -> None:
+    """Cleanly stop the persistent OCR worker and release the Hailo-8L device."""
+    global _PERSISTENT_OCR_CLIENT
+    if _PERSISTENT_OCR_CLIENT is not None:
+        _PERSISTENT_OCR_CLIENT.close()
+        _PERSISTENT_OCR_CLIENT = None
+
+
+atexit.register(shutdown_ocr_worker)
+
+
+def _get_persistent_client(backend: str) -> PersistentOCRClient:
+    global _PERSISTENT_OCR_CLIENT
+    if _PERSISTENT_OCR_CLIENT is not None and _PERSISTENT_OCR_CLIENT.backend != backend:
+        shutdown_ocr_worker()
+    if _PERSISTENT_OCR_CLIENT is None:
+        _PERSISTENT_OCR_CLIENT = PersistentOCRClient(backend=backend)
+    return _PERSISTENT_OCR_CLIENT
+
+
+def _run_persistent_ocr(image_path: str, worker_backend: str, backend_label: str):
+    total_started = time.perf_counter()
+    if not os.path.isfile(image_path):
+        raise FileNotFoundError(f"OCR input image not found: {image_path}")
+
+    preprocess_started = time.perf_counter()
+    prepared_image_path = prepare_hailo_ocr_image(image_path)
+    preprocess_seconds = time.perf_counter() - preprocess_started
+
+    client = _get_persistent_client(worker_backend)
+    result = client.infer(prepared_image_path)
+
+    texts = [str(t).strip() for t in result.get("texts", []) if str(t).strip()]
+    texts = list(dict.fromkeys(texts))
+    if not texts:
+        ocr_print(f"Warning: OCR ({backend_label}) found no text in {image_path}")
+    text = " ".join(texts)
+
+    total_seconds = time.perf_counter() - total_started
+    det_s = float(result.get("det_seconds", 0.0))
+    rec_s = float(result.get("rec_seconds", 0.0))
+    infer_s = float(result.get("infer_seconds", 0.0))
+    ocr_print(
+        f"Timing {os.path.basename(image_path)} [{backend_label}]: "
+        f"preprocess={preprocess_seconds:.3f}s, "
+        f"infer={infer_s:.3f}s (det={det_s:.3f}s, rec={rec_s:.3f}s), "
+        f"total={total_seconds:.3f}s"
+    )
+    return text, len(text)
+
+
+def _run_cpu_ocr(image_path: str):
+    """Run PaddleOCR ONNX on CPU (in-process if installed locally, else via worker)."""
+    global _LOCAL_CPU_OCR_ENGINE
+    total_started = time.perf_counter()
+    if not os.path.isfile(image_path):
+        raise FileNotFoundError(f"OCR input image not found: {image_path}")
+
+    if _LOCAL_CPU_OCR_ENGINE is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            init_started = time.perf_counter()
+            kwargs = {"use_cls": False}
+            if OCR_CPU_THREADS:
+                kwargs["intra_op_num_threads"] = int(OCR_CPU_THREADS)
+            _LOCAL_CPU_OCR_ENGINE = RapidOCR(**kwargs)
+            ocr_print(
+                f"CPU RapidOCR initialized in "
+                f"{time.perf_counter() - init_started:.3f}s"
+            )
+        except ImportError:
+            # When launched under system Python on the Pi, delegate to the
+            # persistent worker inside venv_hailo_apps if available.
+            if os.path.isfile(HAILO_VENV_PYTHON):
+                return _run_persistent_ocr(image_path, "cpu", "cpu")
+            raise RuntimeError(
+                "rapidocr-onnxruntime is not installed. "
+                "Install it with: pip install rapidocr-onnxruntime"
+            )
+
+    preprocess_started = time.perf_counter()
+    prepared_image_path = prepare_hailo_ocr_image(image_path)
+    preprocess_seconds = time.perf_counter() - preprocess_started
+
+    infer_started = time.perf_counter()
+    result, elapse = _LOCAL_CPU_OCR_ENGINE(prepared_image_path)
+    infer_seconds = time.perf_counter() - infer_started
+
+    det_s = float(elapse[0]) if isinstance(elapse, (list, tuple)) and len(elapse) >= 1 else 0.0
+    rec_s = float(elapse[-1]) if isinstance(elapse, (list, tuple)) and len(elapse) >= 2 else 0.0
+
+    texts = [str(item[1]).strip() for item in (result or []) if str(item[1]).strip()]
+    texts = list(dict.fromkeys(texts))
+    if not texts:
+        ocr_print(f"Warning: OCR (cpu) found no text in {image_path}")
+    text = " ".join(texts)
+
+    total_seconds = time.perf_counter() - total_started
+    ocr_print(
+        f"Timing {os.path.basename(image_path)} [cpu]: "
+        f"preprocess={preprocess_seconds:.3f}s, "
+        f"infer={infer_seconds:.3f}s (det={det_s:.3f}s, rec={rec_s:.3f}s), "
+        f"total={total_seconds:.3f}s"
+    )
+    return text, len(text)
+
+
+def run_hailo_cli_ocr(image_path):
+    """Legacy per-image GStreamer `hailo-ocr` CLI pipeline (kept for A/B testing)."""
     total_started = time.perf_counter()
     if not os.path.isfile(image_path):
         raise FileNotFoundError(f"OCR input image not found: {image_path}")
@@ -337,11 +679,26 @@ def run_hailo_ocr(image_path):
     text = " ".join(texts)
     total_seconds = time.perf_counter() - total_started
     ocr_print(
-        f"Timing {os.path.basename(image_path)}: "
+        f"Timing {os.path.basename(image_path)} [hailo_cli]: "
         f"preprocess={preprocess_seconds:.3f}s, "
         f"hailo={inference_seconds:.3f}s, total={total_seconds:.3f}s"
     )
     return text, len(text)
+
+
+def run_hailo_ocr(image_path):
+    """Run OCR using the configured backend (default: persistent HailoInfer worker)."""
+    backend = os.environ.get("OCR_BACKEND", OCR_BACKEND).strip().lower()
+    if backend in ("hailo_persistent", "hailo", "persistent"):
+        return _run_persistent_ocr(image_path, "hailo", "hailo_persistent")
+    if backend in ("hailo_cli", "cli", "gstreamer"):
+        return run_hailo_cli_ocr(image_path)
+    if backend in ("cpu", "rapidocr"):
+        return _run_cpu_ocr(image_path)
+    raise ValueError(
+        f"Unsupported OCR_BACKEND={backend!r}. "
+        "Use 'hailo_persistent', 'hailo_cli', or 'cpu'."
+    )
 
 def mask_and_rotate(original_image):
     gray = cv2.imread(original_image, cv2.IMREAD_GRAYSCALE)
@@ -480,23 +837,26 @@ def main():
         f.write(f"Global_Max_Time_Offset: {global_max_offset:.2f}\n")
         f.write(f"Required_Belt_Run_Time: {required_run_time:.4f}\n\n")
 
-    for frame_no in sorted(frames.keys()):     # process FRAME=1, then FRAME=2
-        seen: List[Tuple[float, float]] = []   # reset duplicate tracker for each frame
-        crops = frames[frame_no]               # list of (full, crop, (x1,y1,x2,y2))
-        for idx, (full_path, crop_path, (x1,y1,x2,y2)) in enumerate(crops, start=1):
-            mid = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+    try:
+        for frame_no in sorted(frames.keys()):     # process FRAME=1, then FRAME=2
+            seen: List[Tuple[float, float]] = []   # reset duplicate tracker for each frame
+            crops = frames[frame_no]               # list of (full, crop, (x1,y1,x2,y2))
+            for idx, (full_path, crop_path, (x1,y1,x2,y2)) in enumerate(crops, start=1):
+                mid = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
-            if is_duplicate_point(mid, seen, threshold=0.01):
-                continue
-            seen.append(mid)
-            # added width and height to the mask and rotate function
-            angle, wb, hb = mask_and_rotate(crop_path)
+                if is_duplicate_point(mid, seen, threshold=0.01):
+                    continue
+                seen.append(mid)
+                # added width and height to the mask and rotate function
+                angle, wb, hb = mask_and_rotate(crop_path)
 
-            best_img, raw_text = run_ocr_and_select()
-            cv2.imwrite(FINAL_OCR_OUTPUT, cv2.imread(best_img))
+                best_img, raw_text = run_ocr_and_select()
+                cv2.imwrite(FINAL_OCR_OUTPUT, cv2.imread(best_img))
 
-            t_offset = frame_time_offsets.get(frame_no, 0.0)
-            update_detection_file(raw_text, angle, idx, mid, frame_no, t_offset, wb, hb)
+                t_offset = frame_time_offsets.get(frame_no, 0.0)
+                update_detection_file(raw_text, angle, idx, mid, frame_no, t_offset, wb, hb)
+    finally:
+        shutdown_ocr_worker()
     print(f"OCR COMPLETE: elapsed time {(time.time()-start):.2f}s")
 
 if __name__ == "__main__":
